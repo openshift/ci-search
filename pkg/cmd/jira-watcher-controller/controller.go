@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/openshift/ci-search/jira"
@@ -30,6 +31,8 @@ type JiraWatcherController struct {
 	rateLimit    *rate.Limiter
 	cachesToSync []cache.InformerSynced
 	queue        workqueue.TypedRateLimitingInterface[string]
+
+	customerCaseCounts sync.Map
 }
 
 func NewJiraWatcherController(jiraClient *jira.Client, jiraInformer cache.SharedIndexInformer, jiraLister *jira.IssueLister, showPrivateMessages bool, bigQueryClient *bigquery.Client, dryRun bool) (*JiraWatcherController, error) {
@@ -49,7 +52,7 @@ func NewJiraWatcherController(jiraClient *jira.Client, jiraInformer cache.Shared
 
 	_, err := jiraInformer.AddEventHandler(&cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.Enqueue,
-		UpdateFunc: func(old, new interface{}) { c.updateIssue(old, new) },
+		UpdateFunc: func(old, new any) { c.updateIssue(old, new) },
 		DeleteFunc: c.Enqueue,
 	})
 	if err != nil {
@@ -59,7 +62,7 @@ func NewJiraWatcherController(jiraClient *jira.Client, jiraInformer cache.Shared
 	return c, nil
 }
 
-func (c *JiraWatcherController) Enqueue(obj interface{}) {
+func (c *JiraWatcherController) Enqueue(obj any) {
 	issue, ok := obj.(*jira.Issue)
 	if !ok {
 		return
@@ -67,7 +70,7 @@ func (c *JiraWatcherController) Enqueue(obj interface{}) {
 	c.queue.Add(issue.Name)
 }
 
-func (c *JiraWatcherController) updateIssue(old, new interface{}) {
+func (c *JiraWatcherController) updateIssue(old, new any) {
 	issue, ok := old.(*jira.Issue)
 	if !ok {
 		return
@@ -96,7 +99,7 @@ func (c *JiraWatcherController) RunWorkers(ctx context.Context, workers int) {
 		return
 	}
 
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go wait.UntilWithContext(ctx, c.runWorker, time.Second)
 	}
 
@@ -127,8 +130,7 @@ func (c *JiraWatcherController) processQueue(ctx context.Context) bool {
 		l = c.maxBatch
 	}
 
-	var keys []interface{}
-	keys = make([]interface{}, 0, l)
+	keys := make([]string, 0, l)
 	var issueIDs []int
 	issueIDs = make([]int, 0, l)
 	for l > 0 {
@@ -149,34 +151,45 @@ func (c *JiraWatcherController) processQueue(ctx context.Context) bool {
 	}
 
 	now := time.Now()
-	err := c.sync(ctx, issueIDs, now)
+	failedIssues, err := c.sync(ctx, issueIDs, now)
 	if err == nil {
-		klog.V(5).Infof("Successfully synced %d issues with bigquery", len(issueIDs))
-		// Cleanup all the keys that we just processed...
-		for _, k := range keys {
-			c.queue.Forget(k.(string))
-			c.queue.Done(k.(string))
-		}
+		c.completeProcessedKeys(keys, failedIssues)
 		return true
 	}
 
 	utilruntime.HandleError(fmt.Errorf("unable to sync issues with bigquery: %w", err))
 	// Ensure that all the keys that we just processed are re-queued...
-	for _, k := range keys {
-		c.queue.AddRateLimited(k.(string))
-		c.queue.Done(k.(string))
+	for _, key := range keys {
+		c.queue.AddRateLimited(key)
+		c.queue.Done(key)
 	}
 
 	return true
 }
 
-func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timestamp time.Time) error {
+func (c *JiraWatcherController) completeProcessedKeys(keys []string, failedIssues map[string]error) {
+	synced := len(keys) - len(failedIssues)
+	klog.V(5).Infof("Successfully synced %d issues with bigquery", synced)
+
+	for _, issueKey := range keys {
+		if issueErr, failed := failedIssues[issueKey]; failed {
+			utilruntime.HandleError(fmt.Errorf("unable to fetch SFDC properties for issue %s: %w", issueKey, issueErr))
+			c.queue.AddRateLimited(issueKey)
+		} else {
+			c.queue.Forget(issueKey)
+		}
+		c.queue.Done(issueKey)
+	}
+}
+
+func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timestamp time.Time) (map[string]error, error) {
+	failedIssues := make(map[string]error)
 	var tickets []*Ticket
 
 	klog.V(5).Infof("Fetching comments, for %d issues, from Jira", len(issueIDs))
 	issueComments, err := c.jiraClient.IssueCommentsByID(ctx, issueIDs...)
 	if err != nil {
-		return fmt.Errorf("failed to retrieve comments from Jira: %v", err)
+		return nil, fmt.Errorf("failed to retrieve comments from Jira: %w", err)
 	}
 
 	if !c.showPrivateMessages {
@@ -200,7 +213,31 @@ func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timest
 		updated.Info = existing.Info
 		updated.RefreshTime = timestamp
 
-		tickets = append(tickets, convertToTicket(updated, timestamp))
+		ticket := convertToTicket(updated, timestamp)
+
+		sfdcCasesCounter, _ := issue.Fields.Unknowns[jira.IssueSFDCCasesCounter].(string)
+		if sfdcCasesCounter != "" {
+			if customerCaseCount, cached := c.cachedCustomerCaseCount(sfdcCasesCounter); cached {
+				ticket.CustomerCaseCount = customerCaseCount
+			} else {
+				var properties jira.SFDCProperties
+				if c.dryRun {
+					klog.Infof("[Dry Run] Fetching SFDC Properties for issue: %s", ticket.Issue.Key)
+					properties.Count = 42 // The answer to everything
+				} else {
+					properties, err = c.jiraClient.GetSFDCProperties(ctx, ticket.Issue.ID)
+					if err != nil {
+						failedIssues[ticket.Issue.ID] = err
+						continue
+					}
+				}
+
+				ticket.CustomerCaseCount = properties.Count
+				c.cacheCustomerCaseCount(sfdcCasesCounter, properties.Count)
+			}
+		}
+
+		tickets = append(tickets, ticket)
 	}
 
 	if len(tickets) > 0 {
@@ -210,9 +247,23 @@ func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timest
 			klog.V(5).Infof("Syncing %d issues to bigquery", len(tickets))
 			err := c.bigqueryClient.WriteRows(ctx, BigqueryDatasetId, BigqueryTableId, tickets)
 			if err != nil {
-				return fmt.Errorf("unable to write to bigquery: %v", err)
+				return nil, fmt.Errorf("unable to write to bigquery: %w", err)
 			}
 		}
 	}
-	return nil
+	return failedIssues, nil
+}
+
+func (c *JiraWatcherController) cachedCustomerCaseCount(sfdcCasesCounter string) (int, bool) {
+	value, cached := c.customerCaseCounts.Load(sfdcCasesCounter)
+	if !cached {
+		return 0, false
+	}
+
+	customerCaseCount, ok := value.(int)
+	return customerCaseCount, ok
+}
+
+func (c *JiraWatcherController) cacheCustomerCaseCount(sfdcCasesCounter string, customerCaseCount int) {
+	c.customerCaseCounts.Store(sfdcCasesCounter, customerCaseCount)
 }

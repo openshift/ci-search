@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -16,6 +18,8 @@ const (
 	IssueQaContactField      = "customfield_10470"
 	IssueTargetVersionField  = "customfield_10855"
 	IssueReleaseBlockerField = "customfield_10847"
+	IssueSFDCCasesCounter    = "customfield_10978"
+	IssueSFDCCasesLinks      = "customfield_10979"
 )
 
 // GetUnknownField will attempt to get the specified field from the Unknowns struct and unmarshal
@@ -187,7 +191,7 @@ func (c *Client) IssueCommentsByID(ctx context.Context, issues ...int) ([]jiraBa
 	jqlQuery := fmt.Sprintf("id IN (%s)", jqlParseIds(issues))
 	options := &jiraBaseClient.SearchOptionsV2{
 		MaxResults: len(issues),
-		Fields:     []string{"comment"},
+		Fields:     []string{"comment", IssueSFDCCasesCounter},
 	}
 	return c.SearchIssuesWithPagination(ctx, jqlQuery, options)
 }
@@ -277,4 +281,132 @@ func (c *Client) SearchIssuesWithPagination(ctx context.Context, jql string, opt
 
 	klog.V(6).Infof("Pagination complete - retrieved %d total issues across %d pages", len(allIssues), pageNum-1)
 	return allIssues, nil
+}
+
+// GetIssueProperty gets the EntityProperly value for the specified issue
+func (c *Client) GetIssueProperty(ctx context.Context, id, key string) (*jiraBaseClient.EntityProperty, error) {
+	apiEndpoint := fmt.Sprintf("/rest/api/3/issue/%s/properties/%s", id, key)
+	req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", apiEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	property := &jiraBaseClient.EntityProperty{}
+	resp, err := c.Client.JiraClient().Do(req, property)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		return nil, jiraClient.HandleJiraError(resp, err)
+	}
+	return property, nil
+}
+
+type SFDCProperties struct {
+	Count int    `json:"count"`
+	Links string `json:"links"`
+}
+
+// GetSFDCProperties gets the unencrypted SFDC values for the specified issue
+// This is accomplished via the following API calls
+//   - /rest/api/3/issue/{issueIdOrKey}/properties/sfdc-cases-counter
+//   - /rest/api/3/issue/{issueIdOrKey}/properties/sfdc-cases-links
+func (c *Client) GetSFDCProperties(ctx context.Context, id string) (SFDCProperties, error) {
+	sfdcProperties := SFDCProperties{}
+
+	counter, err := c.GetIssueProperty(ctx, id, "sfdc-cases-counter")
+	if err != nil {
+		if jiraClient.JiraErrorStatusCode(err) != 404 {
+			return SFDCProperties{}, err
+		}
+	} else {
+		count, err := propertyCount(counter)
+		if err != nil {
+			return SFDCProperties{}, err
+		}
+		sfdcProperties.Count = count
+	}
+
+	// This logic is intentionally being commented out to minimize the volume of API calls
+	// necessary to meet the ask of OCPCRT-954.  Uncommenting it will add an API call per
+	// issue that we process.
+	//
+	//links, err := c.GetIssueProperty(id, "sfdc-cases-links")
+	//if err != nil {
+	//	if jiraClient.JiraErrorStatusCode(err) != 404 {
+	//		return SFDCProperties{}, err
+	//	}
+	//} else {
+	//	linksValue, err := propertyLinks(links)
+	//	if err != nil {
+	//		return SFDCProperties{}, err
+	//	}
+	//	sfdcProperties.Links = linksValue
+	//}
+
+	return sfdcProperties, nil
+}
+
+func propertyCount(property *jiraBaseClient.EntityProperty) (int, error) {
+	value, err := unwrapPropertyValue(property.Value, "value", "count")
+	if err != nil {
+		return 0, err
+	}
+	return countFromValue(value)
+}
+
+func countFromValue(value any) (int, error) {
+	encodedValue, err := json.Marshal(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for SFDC count %v: %w", value, err)
+	}
+
+	var count int
+	if err := json.Unmarshal(encodedValue, &count); err == nil {
+		return count, nil
+	}
+
+	var countString string
+	if err := json.Unmarshal(encodedValue, &countString); err != nil {
+		return 0, fmt.Errorf("invalid value for SFDC count %v", value)
+	}
+
+	count, err = strconv.Atoi(countString)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for SFDC count %q: %w", countString, err)
+	}
+	return count, nil
+}
+
+func propertyLinks(property *jiraBaseClient.EntityProperty) (string, error) {
+	value, err := unwrapPropertyValue(property.Value, "value", "links")
+	if err != nil {
+		return "", err
+	}
+
+	links, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected value type for SFDC links: %T", property.Value)
+	}
+	return links, nil
+}
+
+func unwrapPropertyValue(value any, candidateKeys ...string) (any, error) {
+	valueMap, ok := value.(map[string]any)
+	if !ok {
+		return value, nil
+	}
+
+	keys := make([]string, 0, len(valueMap))
+	for key := range valueMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, candidateKey := range candidateKeys {
+		if nestedValue, ok := valueMap[candidateKey]; ok {
+			return nestedValue, nil
+		}
+	}
+
+	return nil, fmt.Errorf("SFDC property object has none of the expected keys %v; found keys %v", candidateKeys, keys)
 }
