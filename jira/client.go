@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -15,11 +16,10 @@ import (
 )
 
 const (
-	IssueQaContactField      = "customfield_10470"
-	IssueTargetVersionField  = "customfield_10855"
-	IssueReleaseBlockerField = "customfield_10847"
-	IssueSFDCCasesCounter    = "customfield_10978"
-	IssueSFDCCasesLinks      = "customfield_10979"
+	IssueQaContactField       = "customfield_10470"
+	IssueTargetVersionField   = "customfield_10855"
+	IssueReleaseBlockerField  = "customfield_10847"
+	CustomerCaseCountProperty = "sfdc-cases-counter"
 )
 
 // GetUnknownField will attempt to get the specified field from the Unknowns struct and unmarshal
@@ -191,9 +191,65 @@ func (c *Client) IssueCommentsByID(ctx context.Context, issues ...int) ([]jiraBa
 	jqlQuery := fmt.Sprintf("id IN (%s)", jqlParseIds(issues))
 	options := &jiraBaseClient.SearchOptionsV2{
 		MaxResults: len(issues),
-		Fields:     []string{"comment", IssueSFDCCasesCounter},
+		Fields:     []string{"comment"},
 	}
 	return c.SearchIssuesWithPagination(ctx, jqlQuery, options)
+}
+
+type IssueWithProperties struct {
+	jiraBaseClient.Issue
+	Properties map[string]any `json:"properties"`
+}
+
+type searchResultWithProperties struct {
+	Issues        []IssueWithProperties `json:"issues"`
+	IsLast        bool                  `json:"isLast"`
+	NextPageToken string                `json:"nextPageToken"`
+}
+
+func (c *Client) IssueCommentsWithPropertiesByID(ctx context.Context, issues []int, propertyKeys ...string) ([]IssueWithProperties, error) {
+	if len(propertyKeys) > 5 {
+		return nil, fmt.Errorf("jira search supports at most 5 issue properties, got %d", len(propertyKeys))
+	}
+
+	jqlQuery := fmt.Sprintf("id IN (%s)", jqlParseIds(issues))
+	var allIssues []IssueWithProperties
+	var nextPageToken string
+
+	for page := 1; ; page++ {
+		req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", "/rest/api/2/search/jql", nil)
+		if err != nil {
+			return nil, err
+		}
+		query := req.URL.Query()
+		query.Set("jql", jqlQuery)
+		query.Set("maxResults", strconv.Itoa(len(issues)))
+		query.Set("fields", "comment")
+		if len(propertyKeys) > 0 {
+			query.Set("properties", strings.Join(propertyKeys, ","))
+		}
+		if nextPageToken != "" {
+			query.Set("nextPageToken", nextPageToken)
+		}
+		req.URL.RawQuery = query.Encode()
+
+		result := &searchResultWithProperties{}
+		resp, err := c.Client.JiraClient().Do(req, result)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to search issues on page %d: %w", page, jiraClient.HandleJiraError(resp, err))
+		}
+
+		allIssues = append(allIssues, result.Issues...)
+		if result.IsLast || result.NextPageToken == "" {
+			break
+		}
+		nextPageToken = result.NextPageToken
+	}
+
+	return allIssues, nil
 }
 
 func (c *Client) SearchIssues(ctx context.Context, args SearchIssuesArgs) ([]jiraBaseClient.Issue, error) {
@@ -283,81 +339,39 @@ func (c *Client) SearchIssuesWithPagination(ctx context.Context, jql string, opt
 	return allIssues, nil
 }
 
-// GetIssueProperty gets the EntityProperly value for the specified issue
-func (c *Client) GetIssueProperty(ctx context.Context, id, key string) (*jiraBaseClient.EntityProperty, error) {
-	apiEndpoint := fmt.Sprintf("/rest/api/3/issue/%s/properties/%s", id, key)
-	req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", apiEndpoint, nil)
-	if err != nil {
-		return nil, err
+func PropertyValueFromIssue(issue *IssueWithProperties, propertyKey string) (any, bool) {
+	if issue == nil {
+		return nil, false
 	}
-	property := &jiraBaseClient.EntityProperty{}
-	resp, err := c.Client.JiraClient().Do(req, property)
-	if resp != nil {
-		defer resp.Body.Close()
-	}
-	if err != nil {
-		return nil, jiraClient.HandleJiraError(resp, err)
-	}
-	return property, nil
+	value, ok := issue.Properties[propertyKey]
+	return value, ok
 }
 
-type SFDCProperties struct {
-	Count int    `json:"count"`
-	Links string `json:"links"`
-}
-
-// GetSFDCProperties gets the unencrypted SFDC values for the specified issue
-// This is accomplished via the following API calls
-//   - /rest/api/3/issue/{issueIdOrKey}/properties/sfdc-cases-counter
-//   - /rest/api/3/issue/{issueIdOrKey}/properties/sfdc-cases-links
-func (c *Client) GetSFDCProperties(ctx context.Context, id string) (SFDCProperties, error) {
-	sfdcProperties := SFDCProperties{}
-
-	counter, err := c.GetIssueProperty(ctx, id, "sfdc-cases-counter")
-	if err != nil {
-		if jiraClient.JiraErrorStatusCode(err) != 404 {
-			return SFDCProperties{}, err
-		}
-	} else {
-		count, err := propertyCount(counter)
-		if err != nil {
-			return SFDCProperties{}, err
-		}
-		sfdcProperties.Count = count
+func CustomerCaseCountFromIssue(issue *IssueWithProperties) (int, error) {
+	value, ok := PropertyValueFromIssue(issue, CustomerCaseCountProperty)
+	if !ok {
+		return 0, nil
 	}
 
-	// This logic is intentionally being commented out to minimize the volume of API calls
-	// necessary to meet the ask of OCPCRT-954.  Uncommenting it will add an API call per
-	// issue that we process.
-	//
-	//links, err := c.GetIssueProperty(id, "sfdc-cases-links")
-	//if err != nil {
-	//	if jiraClient.JiraErrorStatusCode(err) != 404 {
-	//		return SFDCProperties{}, err
-	//	}
-	//} else {
-	//	linksValue, err := propertyLinks(links)
-	//	if err != nil {
-	//		return SFDCProperties{}, err
-	//	}
-	//	sfdcProperties.Links = linksValue
-	//}
-
-	return sfdcProperties, nil
-}
-
-func propertyCount(property *jiraBaseClient.EntityProperty) (int, error) {
-	value, err := unwrapPropertyValue(property.Value, "value", "count")
+	propertyValue, err := unwrapPropertyValue(value, "value", "count")
 	if err != nil {
 		return 0, err
 	}
-	return countFromValue(value)
+	count, err := customerCaseCountFromValue(propertyValue)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
-func countFromValue(value any) (int, error) {
+func customerCaseCountFromValue(value any) (int, error) {
+	if value == nil {
+		return 0, fmt.Errorf("invalid customer case count: null value")
+	}
+
 	encodedValue, err := json.Marshal(value)
 	if err != nil {
-		return 0, fmt.Errorf("invalid value for SFDC count %v: %w", value, err)
+		return 0, fmt.Errorf("invalid value for customer case count %v: %w", value, err)
 	}
 
 	var count int
@@ -367,27 +381,14 @@ func countFromValue(value any) (int, error) {
 
 	var countString string
 	if err := json.Unmarshal(encodedValue, &countString); err != nil {
-		return 0, fmt.Errorf("invalid value for SFDC count %v", value)
+		return 0, fmt.Errorf("invalid value for customer case count %v", value)
 	}
 
 	count, err = strconv.Atoi(countString)
 	if err != nil {
-		return 0, fmt.Errorf("invalid value for SFDC count %q: %w", countString, err)
+		return 0, fmt.Errorf("invalid value for customer case count %q: %w", countString, err)
 	}
 	return count, nil
-}
-
-func propertyLinks(property *jiraBaseClient.EntityProperty) (string, error) {
-	value, err := unwrapPropertyValue(property.Value, "value", "links")
-	if err != nil {
-		return "", err
-	}
-
-	links, ok := value.(string)
-	if !ok {
-		return "", fmt.Errorf("unexpected value type for SFDC links: %T", property.Value)
-	}
-	return links, nil
 }
 
 func unwrapPropertyValue(value any, candidateKeys ...string) (any, error) {
@@ -408,5 +409,5 @@ func unwrapPropertyValue(value any, candidateKeys ...string) (any, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("SFDC property object has none of the expected keys %v; found keys %v", candidateKeys, keys)
+	return nil, fmt.Errorf("property object has none of the expected keys %v; found keys %v", candidateKeys, keys)
 }

@@ -26,7 +26,7 @@ func TestCompleteProcessedKeysRetriesOnlyFailedIssues(t *testing.T) {
 	}
 
 	controller.completeProcessedKeys(keys, map[string]error{
-		"2": errors.New("sfdc unavailable"),
+		"2": errors.New("customer case count unavailable"),
 	})
 
 	if actual := queue.NumRequeues("2"); actual != 1 {
@@ -36,25 +36,5 @@ func TestCompleteProcessedKeysRetriesOnlyFailedIssues(t *testing.T) {
 		if actual := queue.NumRequeues(issueID); actual != 0 {
 			t.Fatalf("expected issue %s to have no requeues, got %d", issueID, actual)
 		}
-	}
-}
-
-func TestCustomerCaseCountCache(t *testing.T) {
-	controller := &JiraWatcherController{}
-
-	if _, cached := controller.cachedCustomerCaseCount("encrypted-count"); cached {
-		t.Fatal("expected an unseen SFDC count to be uncached")
-	}
-
-	controller.cacheCustomerCaseCount("encrypted-count", 3)
-	customerCaseCount, cached := controller.cachedCustomerCaseCount("encrypted-count")
-	if !cached || customerCaseCount != 3 {
-		t.Fatalf("expected cached SFDC count 3, got %d (cached=%t)", customerCaseCount, cached)
-	}
-
-	controller.cacheCustomerCaseCount("encrypted-zero-count", 0)
-	customerCaseCount, cached = controller.cachedCustomerCaseCount("encrypted-zero-count")
-	if !cached || customerCaseCount != 0 {
-		t.Fatalf("expected cached zero SFDC count, got %d (cached=%t)", customerCaseCount, cached)
 	}
 }

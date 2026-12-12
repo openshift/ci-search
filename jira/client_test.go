@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -14,6 +17,95 @@ import (
 
 func init() {
 	klog.InitFlags(flag.CommandLine)
+}
+
+func TestCustomerCaseCountFromValue(t *testing.T) {
+	for _, value := range []any{0, "0", 42, "42"} {
+		count, err := customerCaseCountFromValue(value)
+		if err != nil {
+			t.Fatalf("expected %v to be valid: %v", value, err)
+		}
+		expected := 42
+		if value == 0 || value == "0" {
+			expected = 0
+		}
+		if count != expected {
+			t.Fatalf("expected count %d for %v, got %d", expected, value, count)
+		}
+	}
+
+	if _, err := customerCaseCountFromValue(nil); err == nil {
+		t.Fatal("expected nil customer case count to be invalid")
+	}
+}
+
+func TestPropertyValueFromIssue(t *testing.T) {
+	issue := &IssueWithProperties{
+		Properties: map[string]any{"example-property": "example value"},
+	}
+
+	value, ok := PropertyValueFromIssue(issue, "example-property")
+	if !ok || value != "example value" {
+		t.Fatalf("expected example property value, got %q (found=%t)", value, ok)
+	}
+	if _, ok := PropertyValueFromIssue(issue, "missing-property"); ok {
+		t.Fatal("expected missing property not to be found")
+	}
+	if _, ok := PropertyValueFromIssue(nil, "example-property"); ok {
+		t.Fatal("expected no property from a nil issue")
+	}
+}
+
+func TestIssueCommentsWithPropertiesByIDReturnsRequestedProperties(t *testing.T) {
+	var requestedFields, requestedProperties string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		requestedFields = query.Get("fields")
+		requestedProperties = query.Get("properties")
+		fmt.Fprintf(w, `{
+			"issues": [{
+				"id": "123",
+				"fields": {"comment": {}},
+				"properties": {"example-property": "example value", "%s": {"count": 42}}
+			}],
+			"isLast": true
+		}`, CustomerCaseCountProperty)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.IssueCommentsWithPropertiesByID(
+		context.Background(),
+		[]int{123},
+		"example-property",
+		CustomerCaseCountProperty,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("expected one issue, got %d", len(issues))
+	}
+	exampleValue, ok := PropertyValueFromIssue(&issues[0], "example-property")
+	if !ok || exampleValue != "example value" {
+		t.Fatalf("expected example property value, got %q (found=%t)", exampleValue, ok)
+	}
+
+	customerCaseCount, err := CustomerCaseCountFromIssue(&issues[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if requestedFields != "comment" || requestedProperties != "example-property,"+CustomerCaseCountProperty {
+		t.Fatalf("unexpected issue property request: fields=%q properties=%q", requestedFields, requestedProperties)
+	}
+	if customerCaseCount != 42 {
+		t.Fatalf("expected bound customer case count 42, got %d", customerCaseCount)
+	}
 }
 
 func TestClient_IssuesByID(t *testing.T) {

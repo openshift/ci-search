@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"sync"
 	"time"
 
+	jiraBaseClient "github.com/andygrunwald/go-jira"
 	"github.com/openshift/ci-search/jira"
 	"github.com/openshift/ci-search/pkg/bigquery"
 	helpers "github.com/openshift/ci-search/pkg/jira"
@@ -31,8 +31,6 @@ type JiraWatcherController struct {
 	rateLimit    *rate.Limiter
 	cachesToSync []cache.InformerSynced
 	queue        workqueue.TypedRateLimitingInterface[string]
-
-	customerCaseCounts sync.Map
 }
 
 func NewJiraWatcherController(jiraClient *jira.Client, jiraInformer cache.SharedIndexInformer, jiraLister *jira.IssueLister, showPrivateMessages bool, bigQueryClient *bigquery.Client, dryRun bool) (*JiraWatcherController, error) {
@@ -173,7 +171,7 @@ func (c *JiraWatcherController) completeProcessedKeys(keys []string, failedIssue
 
 	for _, issueKey := range keys {
 		if issueErr, failed := failedIssues[issueKey]; failed {
-			utilruntime.HandleError(fmt.Errorf("unable to fetch SFDC properties for issue %s: %w", issueKey, issueErr))
+			utilruntime.HandleError(fmt.Errorf("unable to process customer case count for issue %s: %w", issueKey, issueErr))
 			c.queue.AddRateLimited(issueKey)
 		} else {
 			c.queue.Forget(issueKey)
@@ -187,16 +185,21 @@ func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timest
 	var tickets []*Ticket
 
 	klog.V(5).Infof("Fetching comments, for %d issues, from Jira", len(issueIDs))
-	issueComments, err := c.jiraClient.IssueCommentsByID(ctx, issueIDs...)
+	issueComments, err := c.jiraClient.IssueCommentsWithPropertiesByID(ctx, issueIDs, jira.CustomerCaseCountProperty)
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve comments from Jira: %w", err)
 	}
 
 	if !c.showPrivateMessages {
-		helpers.FilterIssueComments(&issueComments)
+		baseIssues := make([]jiraBaseClient.Issue, len(issueComments))
+		for index := range issueComments {
+			baseIssues[index] = issueComments[index].Issue
+		}
+		helpers.FilterIssueComments(&baseIssues)
 	}
 
-	for _, issue := range issueComments {
+	for index := range issueComments {
+		issue := &issueComments[index]
 		id, err := strconv.Atoi(issue.ID)
 		if err != nil {
 			klog.Errorf("Unable to determine issue ID from: %s", issue.ID)
@@ -215,27 +218,12 @@ func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timest
 
 		ticket := convertToTicket(updated, timestamp)
 
-		sfdcCasesCounter, _ := issue.Fields.Unknowns[jira.IssueSFDCCasesCounter].(string)
-		if sfdcCasesCounter != "" {
-			if customerCaseCount, cached := c.cachedCustomerCaseCount(sfdcCasesCounter); cached {
-				ticket.CustomerCaseCount = customerCaseCount
-			} else {
-				var properties jira.SFDCProperties
-				if c.dryRun {
-					klog.Infof("[Dry Run] Fetching SFDC Properties for issue: %s", ticket.Issue.Key)
-					properties.Count = 42 // The answer to everything
-				} else {
-					properties, err = c.jiraClient.GetSFDCProperties(ctx, ticket.Issue.ID)
-					if err != nil {
-						failedIssues[ticket.Issue.ID] = err
-						continue
-					}
-				}
-
-				ticket.CustomerCaseCount = properties.Count
-				c.cacheCustomerCaseCount(sfdcCasesCounter, properties.Count)
-			}
+		customerCaseCount, err := jira.CustomerCaseCountFromIssue(issue)
+		if err != nil {
+			failedIssues[ticket.Issue.ID] = err
+			continue
 		}
+		ticket.CustomerCaseCount = customerCaseCount
 
 		tickets = append(tickets, ticket)
 	}
@@ -252,18 +240,4 @@ func (c *JiraWatcherController) sync(ctx context.Context, issueIDs []int, timest
 		}
 	}
 	return failedIssues, nil
-}
-
-func (c *JiraWatcherController) cachedCustomerCaseCount(sfdcCasesCounter string) (int, bool) {
-	value, cached := c.customerCaseCounts.Load(sfdcCasesCounter)
-	if !cached {
-		return 0, false
-	}
-
-	customerCaseCount, ok := value.(int)
-	return customerCaseCount, ok
-}
-
-func (c *JiraWatcherController) cacheCustomerCaseCount(sfdcCasesCounter string, customerCaseCount int) {
-	c.customerCaseCounts.Store(sfdcCasesCounter, customerCaseCount)
 }
