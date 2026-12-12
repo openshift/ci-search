@@ -75,46 +75,48 @@ type ReleaseBlocker struct {
 }
 
 type Ticket struct {
-	RecordCreated   time.Time      `bigquery:"record_created"`
-	Issue           Issue          `bigquery:"issue"`
-	Description     string         `bigquery:"description"`
-	Creator         string         `bigquery:"creator"`
-	Assignee        string         `bigquery:"assignee"`
-	Status          Status         `bigquery:"status"`
-	Priority        Priority       `bigquery:"priority"`
-	Labels          []string       `bigquery:"labels"`
-	TargetVersions  []Version      `bigquery:"target_versions"`
-	Resolution      Resolution     `bigquery:"resolution"`
-	Comments        []Comment      `bigquery:"comments"`
-	Summary         string         `bigquery:"summary"`
-	Components      []Component    `bigquery:"components"`
-	FixVersions     []Version      `bigquery:"fix_versions"`
-	AffectsVersions []Version      `bigquery:"affects_versions"`
-	LastChangedTime time.Time      `bigquery:"last_changed_time"`
-	CustomFields    []CustomField  `bigquery:"custom_fields"`
-	ReleaseBlocker  ReleaseBlocker `bigquery:"release_blocker"`
+	RecordCreated     time.Time      `bigquery:"record_created"`
+	Issue             Issue          `bigquery:"issue"`
+	Description       string         `bigquery:"description"`
+	Creator           string         `bigquery:"creator"`
+	Assignee          string         `bigquery:"assignee"`
+	Status            Status         `bigquery:"status"`
+	Priority          Priority       `bigquery:"priority"`
+	Labels            []string       `bigquery:"labels"`
+	TargetVersions    []Version      `bigquery:"target_versions"`
+	Resolution        Resolution     `bigquery:"resolution"`
+	Comments          []Comment      `bigquery:"comments"`
+	Summary           string         `bigquery:"summary"`
+	Components        []Component    `bigquery:"components"`
+	FixVersions       []Version      `bigquery:"fix_versions"`
+	AffectsVersions   []Version      `bigquery:"affects_versions"`
+	LastChangedTime   time.Time      `bigquery:"last_changed_time"`
+	CustomFields      []CustomField  `bigquery:"custom_fields"`
+	ReleaseBlocker    ReleaseBlocker `bigquery:"release_blocker"`
+	CustomerCaseCount int            `bigquery:"customer_case_count"`
 }
 
 func (t *Ticket) Save() (map[string]bigquery.Value, string, error) {
 	return map[string]bigquery.Value{
-		"record_created":    t.RecordCreated,
-		"issue":             t.Issue,
-		"description":       t.Description,
-		"creator":           t.Creator,
-		"assignee":          t.Assignee,
-		"status":            t.Status,
-		"priority":          t.Priority,
-		"labels":            t.Labels,
-		"target_versions":   t.TargetVersions,
-		"resolution":        t.Resolution,
-		"comments":          t.Comments,
-		"summary":           t.Summary,
-		"components":        t.Components,
-		"fix_versions":      t.FixVersions,
-		"affects_versions":  t.AffectsVersions,
-		"last_changed_time": t.LastChangedTime,
-		"custom_fields":     t.CustomFields,
-		"release_blocker":   t.ReleaseBlocker,
+		"record_created":      t.RecordCreated,
+		"issue":               t.Issue,
+		"description":         t.Description,
+		"creator":             t.Creator,
+		"assignee":            t.Assignee,
+		"status":              t.Status,
+		"priority":            t.Priority,
+		"labels":              t.Labels,
+		"target_versions":     t.TargetVersions,
+		"resolution":          t.Resolution,
+		"comments":            t.Comments,
+		"summary":             t.Summary,
+		"components":          t.Components,
+		"fix_versions":        t.FixVersions,
+		"affects_versions":    t.AffectsVersions,
+		"last_changed_time":   t.LastChangedTime,
+		"custom_fields":       t.CustomFields,
+		"release_blocker":     t.ReleaseBlocker,
+		"customer_case_count": t.CustomerCaseCount,
 	}, bigquery.NoDedupeID, nil
 }
 
@@ -125,22 +127,23 @@ func convertToTicket(issueComments *jira.IssueComments, timestamp time.Time) *Ti
 			ID:  issueComments.Info.ID,
 			Key: issueComments.Info.Key,
 		},
-		Description:     helpers.LineSafe(issueComments.Info.Fields.Description),
-		Creator:         helpers.UserFieldDisplayName(issueComments.Info.Fields.Creator),
-		Assignee:        helpers.UserFieldDisplayName(issueComments.Info.Fields.Assignee),
-		Status:          getStatus(issueComments.Info.Fields.Status),
-		Priority:        getPriority(issueComments.Info.Fields.Priority),
-		Labels:          helpers.ArrayLineSafe(issueComments.Info.Fields.Labels),
-		TargetVersions:  getTargetVersions(issueComments.Info),
-		Resolution:      getResolution(issueComments.Info.Fields.Resolution),
-		Comments:        getComments(issueComments.Comments),
-		Summary:         helpers.LineSafe(issueComments.Info.Fields.Summary),
-		Components:      getComponents(issueComments.Info.Fields.Components),
-		FixVersions:     getFixVersions(issueComments.Info.Fields.FixVersions),
-		AffectsVersions: getAffectsVersions(issueComments.Info.Fields.AffectsVersions),
-		LastChangedTime: getUpdatedTime(issueComments.Info.Fields.Updated),
-		CustomFields:    getCustomFields(issueComments.Info),
-		ReleaseBlocker:  getReleaseBlocker(issueComments.Info),
+		Description:       helpers.LineSafe(issueComments.Info.Fields.Description),
+		Creator:           helpers.UserFieldDisplayName(issueComments.Info.Fields.Creator),
+		Assignee:          helpers.UserFieldDisplayName(issueComments.Info.Fields.Assignee),
+		Status:            getStatus(issueComments.Info.Fields.Status),
+		Priority:          getPriority(issueComments.Info.Fields.Priority),
+		Labels:            helpers.ArrayLineSafe(issueComments.Info.Fields.Labels),
+		TargetVersions:    getTargetVersions(issueComments.Info),
+		Resolution:        getResolution(issueComments.Info.Fields.Resolution),
+		Comments:          getComments(issueComments.Comments),
+		Summary:           helpers.LineSafe(issueComments.Info.Fields.Summary),
+		Components:        getComponents(issueComments.Info.Fields.Components),
+		FixVersions:       getFixVersions(issueComments.Info.Fields.FixVersions),
+		AffectsVersions:   getAffectsVersions(issueComments.Info.Fields.AffectsVersions),
+		LastChangedTime:   getUpdatedTime(issueComments.Info.Fields.Updated),
+		CustomFields:      getCustomFields(issueComments.Info),
+		ReleaseBlocker:    getReleaseBlocker(issueComments.Info),
+		CustomerCaseCount: 0, // This needs to be set out of band via a jira API call
 	}
 }
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -13,9 +16,10 @@ import (
 )
 
 const (
-	IssueQaContactField      = "customfield_10470"
-	IssueTargetVersionField  = "customfield_10855"
-	IssueReleaseBlockerField = "customfield_10847"
+	IssueQaContactField       = "customfield_10470"
+	IssueTargetVersionField   = "customfield_10855"
+	IssueReleaseBlockerField  = "customfield_10847"
+	CustomerCaseCountProperty = "sfdc-cases-counter"
 )
 
 // GetUnknownField will attempt to get the specified field from the Unknowns struct and unmarshal
@@ -192,6 +196,62 @@ func (c *Client) IssueCommentsByID(ctx context.Context, issues ...int) ([]jiraBa
 	return c.SearchIssuesWithPagination(ctx, jqlQuery, options)
 }
 
+type IssueWithProperties struct {
+	jiraBaseClient.Issue
+	Properties map[string]any `json:"properties"`
+}
+
+type searchResultWithProperties struct {
+	Issues        []IssueWithProperties `json:"issues"`
+	IsLast        bool                  `json:"isLast"`
+	NextPageToken string                `json:"nextPageToken"`
+}
+
+func (c *Client) IssueCommentsWithPropertiesByID(ctx context.Context, issues []int, propertyKeys ...string) ([]IssueWithProperties, error) {
+	if len(propertyKeys) > 5 {
+		return nil, fmt.Errorf("jira search supports at most 5 issue properties, got %d", len(propertyKeys))
+	}
+
+	jqlQuery := fmt.Sprintf("id IN (%s)", jqlParseIds(issues))
+	var allIssues []IssueWithProperties
+	var nextPageToken string
+
+	for page := 1; ; page++ {
+		req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", "/rest/api/2/search/jql", nil)
+		if err != nil {
+			return nil, err
+		}
+		query := req.URL.Query()
+		query.Set("jql", jqlQuery)
+		query.Set("maxResults", strconv.Itoa(len(issues)))
+		query.Set("fields", "comment")
+		if len(propertyKeys) > 0 {
+			query.Set("properties", strings.Join(propertyKeys, ","))
+		}
+		if nextPageToken != "" {
+			query.Set("nextPageToken", nextPageToken)
+		}
+		req.URL.RawQuery = query.Encode()
+
+		result := &searchResultWithProperties{}
+		resp, err := c.Client.JiraClient().Do(req, result)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to search issues on page %d: %w", page, jiraClient.HandleJiraError(resp, err))
+		}
+
+		allIssues = append(allIssues, result.Issues...)
+		if result.IsLast || result.NextPageToken == "" {
+			break
+		}
+		nextPageToken = result.NextPageToken
+	}
+
+	return allIssues, nil
+}
+
 func (c *Client) SearchIssues(ctx context.Context, args SearchIssuesArgs) ([]jiraBaseClient.Issue, error) {
 	searchOptions := &jiraBaseClient.SearchOptionsV2{}
 	if args.MaxResults == 0 {
@@ -277,4 +337,77 @@ func (c *Client) SearchIssuesWithPagination(ctx context.Context, jql string, opt
 
 	klog.V(6).Infof("Pagination complete - retrieved %d total issues across %d pages", len(allIssues), pageNum-1)
 	return allIssues, nil
+}
+
+func PropertyValueFromIssue(issue *IssueWithProperties, propertyKey string) (any, bool) {
+	if issue == nil {
+		return nil, false
+	}
+	value, ok := issue.Properties[propertyKey]
+	return value, ok
+}
+
+func CustomerCaseCountFromIssue(issue *IssueWithProperties) (int, error) {
+	value, ok := PropertyValueFromIssue(issue, CustomerCaseCountProperty)
+	if !ok {
+		return 0, nil
+	}
+
+	propertyValue, err := unwrapPropertyValue(value, "value", "count")
+	if err != nil {
+		return 0, err
+	}
+	count, err := customerCaseCountFromValue(propertyValue)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func customerCaseCountFromValue(value any) (int, error) {
+	if value == nil {
+		return 0, fmt.Errorf("invalid customer case count: null value")
+	}
+
+	encodedValue, err := json.Marshal(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for customer case count %v: %w", value, err)
+	}
+
+	var count int
+	if err := json.Unmarshal(encodedValue, &count); err == nil {
+		return count, nil
+	}
+
+	var countString string
+	if err := json.Unmarshal(encodedValue, &countString); err != nil {
+		return 0, fmt.Errorf("invalid value for customer case count %v", value)
+	}
+
+	count, err = strconv.Atoi(countString)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for customer case count %q: %w", countString, err)
+	}
+	return count, nil
+}
+
+func unwrapPropertyValue(value any, candidateKeys ...string) (any, error) {
+	valueMap, ok := value.(map[string]any)
+	if !ok {
+		return value, nil
+	}
+
+	keys := make([]string, 0, len(valueMap))
+	for key := range valueMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, candidateKey := range candidateKeys {
+		if nestedValue, ok := valueMap[candidateKey]; ok {
+			return nestedValue, nil
+		}
+	}
+
+	return nil, fmt.Errorf("property object has none of the expected keys %v; found keys %v", candidateKeys, keys)
 }
