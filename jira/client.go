@@ -376,7 +376,7 @@ func customerCaseCountFromValue(value any) (int, error) {
 
 	var count int
 	if err := json.Unmarshal(encodedValue, &count); err == nil {
-		return count, nil
+		return nonNegativeCustomerCaseCount(count)
 	}
 
 	var countString string
@@ -387,6 +387,13 @@ func customerCaseCountFromValue(value any) (int, error) {
 	count, err = strconv.Atoi(countString)
 	if err != nil {
 		return 0, fmt.Errorf("invalid value for customer case count %q: %w", countString, err)
+	}
+	return nonNegativeCustomerCaseCount(count)
+}
+
+func nonNegativeCustomerCaseCount(count int) (int, error) {
+	if count < 0 {
+		return 0, fmt.Errorf("invalid customer case count %d: must be nonnegative", count)
 	}
 	return count, nil
 }

@@ -37,6 +37,12 @@ func TestCustomerCaseCountFromValue(t *testing.T) {
 	if _, err := customerCaseCountFromValue(nil); err == nil {
 		t.Fatal("expected nil customer case count to be invalid")
 	}
+
+	for _, value := range []any{-1, "-1"} {
+		if _, err := customerCaseCountFromValue(value); err == nil {
+			t.Fatalf("expected negative customer case count %v to be invalid", value)
+		}
+	}
 }
 
 func TestPropertyValueFromIssue(t *testing.T) {
