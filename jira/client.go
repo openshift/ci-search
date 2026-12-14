@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -208,10 +209,127 @@ type searchResultWithProperties struct {
 }
 
 func (c *Client) IssueCommentsWithPropertiesByID(ctx context.Context, issues []int, propertyKeys ...string) ([]IssueWithProperties, error) {
+	return c.searchIssuesWithPropertiesByID(ctx, []string{"comment"}, issues, propertyKeys...)
+}
+
+func (c *Client) IssuesWithPropertiesByID(ctx context.Context, issues []int, propertyKeys ...string) ([]IssueWithProperties, error) {
+	return c.searchIssuesWithPropertiesByID(ctx, []string{"id", "key"}, issues, propertyKeys...)
+}
+
+func (c *Client) IssuesWithPropertiesByKey(ctx context.Context, issueKeys []string, propertyKeys ...string) ([]IssueWithProperties, error) {
+	return c.searchIssuesWithPropertiesByKey(ctx, []string{"id", "key"}, issueKeys, propertyKeys...)
+}
+
+// ResolveIssuesByKey returns the current Jira issue for each requested key.
+// Batch search can resolve keys that are still current, but moved keys require
+// an individual lookup because search returns only the issue's current key.
+func (c *Client) ResolveIssuesByKey(ctx context.Context, issueKeys []string) (map[string]IssueWithProperties, error) {
+	return c.resolveIssuesByKey(ctx, issueKeys, nil)
+}
+
+// ResolveIssuesWithPropertiesByKey returns the current Jira issue and requested
+// properties for each requested key. The map is keyed by the requested key so
+// historical keys that resolve to a new project key remain associated with the
+// BigQuery row that requested them.
+func (c *Client) ResolveIssuesWithPropertiesByKey(ctx context.Context, issueKeys []string, propertyKeys ...string) (map[string]IssueWithProperties, error) {
+	return c.resolveIssuesByKey(ctx, issueKeys, propertyKeys)
+}
+
+func (c *Client) resolveIssuesByKey(ctx context.Context, issueKeys []string, propertyKeys []string) (map[string]IssueWithProperties, error) {
 	if len(propertyKeys) > 5 {
 		return nil, fmt.Errorf("jira search supports at most 5 issue properties, got %d", len(propertyKeys))
 	}
 
+	allIssues, err := c.searchIssuesByKey(ctx, []string{"id", "key"}, issueKeys, propertyKeys)
+	if err != nil {
+		return nil, err
+	}
+
+	requestedIssueKeys := make(map[string]struct{}, len(issueKeys))
+	for _, issueKey := range issueKeys {
+		requestedIssueKeys[issueKey] = struct{}{}
+	}
+	resolvedIssues := make(map[string]IssueWithProperties, len(issueKeys))
+	for index := range allIssues {
+		issue := allIssues[index]
+		if issue.ID == "" || issue.Key == "" {
+			return nil, fmt.Errorf("Jira search returned an issue without an id or key")
+		}
+		if _, found := requestedIssueKeys[issue.Key]; !found {
+			continue
+		}
+		resolvedIssues[issue.Key] = issue
+	}
+
+	for _, requestedKey := range issueKeys {
+		if _, found := resolvedIssues[requestedKey]; found {
+			continue
+		}
+		issue, err := c.issueWithPropertiesByKey(ctx, []string{"id", "key"}, requestedKey, propertyKeys)
+		if err != nil {
+			return nil, err
+		}
+		if issue == nil {
+			continue
+		}
+		if issue.ID == "" || issue.Key == "" {
+			return nil, fmt.Errorf("Jira returned issue %s without an id or key", requestedKey)
+		}
+		resolvedIssues[requestedKey] = *issue
+	}
+
+	return resolvedIssues, nil
+}
+
+func (c *Client) searchIssuesWithPropertiesByID(ctx context.Context, fields []string, issues []int, propertyKeys ...string) ([]IssueWithProperties, error) {
+	if len(propertyKeys) > 5 {
+		return nil, fmt.Errorf("jira search supports at most 5 issue properties, got %d", len(propertyKeys))
+	}
+
+	allIssues, err := c.searchIssuesByID(ctx, fields, issues, propertyKeys)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(propertyKeys) == 0 {
+		return allIssues, nil
+	}
+
+	foundIssueIDs := make(map[string]struct{}, len(allIssues))
+	for index := range allIssues {
+		foundIssueIDs[allIssues[index].ID] = struct{}{}
+	}
+
+	missingIssueIDs := make([]int, 0)
+	for _, issueID := range issues {
+		if _, found := foundIssueIDs[strconv.Itoa(issueID)]; !found {
+			missingIssueIDs = append(missingIssueIDs, issueID)
+		}
+	}
+	if len(missingIssueIDs) == 0 {
+		return allIssues, nil
+	}
+
+	fallbackIssues, err := c.searchIssuesByID(ctx, fields, missingIssueIDs, nil)
+	if err != nil {
+		return nil, err
+	}
+	allIssues = append(allIssues, fallbackIssues...)
+
+	stillMissingIssueIDs := missingIssueIDsNotIn(fallbackIssues, missingIssueIDs)
+	for _, issueID := range stillMissingIssueIDs {
+		issue, err := c.issueWithPropertiesByID(ctx, fields, issueID, propertyKeys)
+		if err != nil {
+			return nil, err
+		}
+		if issue != nil {
+			allIssues = append(allIssues, *issue)
+		}
+	}
+	return allIssues, nil
+}
+
+func (c *Client) searchIssuesByID(ctx context.Context, fields []string, issues []int, propertyKeys []string) ([]IssueWithProperties, error) {
 	jqlQuery := fmt.Sprintf("id IN (%s)", jqlParseIds(issues))
 	var allIssues []IssueWithProperties
 	var nextPageToken string
@@ -224,7 +342,7 @@ func (c *Client) IssueCommentsWithPropertiesByID(ctx context.Context, issues []i
 		query := req.URL.Query()
 		query.Set("jql", jqlQuery)
 		query.Set("maxResults", strconv.Itoa(len(issues)))
-		query.Set("fields", "comment")
+		query.Set("fields", strings.Join(fields, ","))
 		if len(propertyKeys) > 0 {
 			query.Set("properties", strings.Join(propertyKeys, ","))
 		}
@@ -250,6 +368,177 @@ func (c *Client) IssueCommentsWithPropertiesByID(ctx context.Context, issues []i
 	}
 
 	return allIssues, nil
+}
+
+func (c *Client) searchIssuesWithPropertiesByKey(ctx context.Context, fields []string, issueKeys []string, propertyKeys ...string) ([]IssueWithProperties, error) {
+	if len(propertyKeys) > 5 {
+		return nil, fmt.Errorf("jira search supports at most 5 issue properties, got %d", len(propertyKeys))
+	}
+
+	allIssues, err := c.searchIssuesByKey(ctx, fields, issueKeys, propertyKeys)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(propertyKeys) == 0 {
+		return allIssues, nil
+	}
+
+	foundIssueKeys := make(map[string]struct{}, len(allIssues))
+	for index := range allIssues {
+		foundIssueKeys[allIssues[index].Key] = struct{}{}
+	}
+
+	missingIssueKeys := make([]string, 0)
+	for _, issueKey := range issueKeys {
+		if _, found := foundIssueKeys[issueKey]; !found {
+			missingIssueKeys = append(missingIssueKeys, issueKey)
+		}
+	}
+	if len(missingIssueKeys) == 0 {
+		return allIssues, nil
+	}
+
+	fallbackIssues, err := c.searchIssuesByKey(ctx, fields, missingIssueKeys, nil)
+	if err != nil {
+		return nil, err
+	}
+	allIssues = append(allIssues, fallbackIssues...)
+
+	stillMissingIssueKeys := missingIssueKeysNotIn(fallbackIssues, missingIssueKeys)
+	for _, issueKey := range stillMissingIssueKeys {
+		issue, err := c.issueWithPropertiesByKey(ctx, fields, issueKey, propertyKeys)
+		if err != nil {
+			return nil, err
+		}
+		if issue != nil {
+			allIssues = append(allIssues, *issue)
+		}
+	}
+	return allIssues, nil
+}
+
+func (c *Client) searchIssuesByKey(ctx context.Context, fields []string, issueKeys []string, propertyKeys []string) ([]IssueWithProperties, error) {
+	jqlQuery := fmt.Sprintf("key IN (%s)", jqlParseKeys(issueKeys))
+	var allIssues []IssueWithProperties
+	var nextPageToken string
+
+	for page := 1; ; page++ {
+		req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", "/rest/api/2/search/jql", nil)
+		if err != nil {
+			return nil, err
+		}
+		query := req.URL.Query()
+		query.Set("jql", jqlQuery)
+		query.Set("maxResults", strconv.Itoa(len(issueKeys)))
+		query.Set("fields", strings.Join(fields, ","))
+		if len(propertyKeys) > 0 {
+			query.Set("properties", strings.Join(propertyKeys, ","))
+		}
+		if nextPageToken != "" {
+			query.Set("nextPageToken", nextPageToken)
+		}
+		req.URL.RawQuery = query.Encode()
+
+		result := &searchResultWithProperties{}
+		resp, err := c.Client.JiraClient().Do(req, result)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to search issues on page %d: %w", page, jiraClient.HandleJiraError(resp, err))
+		}
+
+		allIssues = append(allIssues, result.Issues...)
+		if result.IsLast || result.NextPageToken == "" {
+			break
+		}
+		nextPageToken = result.NextPageToken
+	}
+
+	return allIssues, nil
+}
+
+func missingIssueIDsNotIn(issues []IssueWithProperties, requestedIssueIDs []int) []int {
+	foundIssueIDs := make(map[string]struct{}, len(issues))
+	for index := range issues {
+		foundIssueIDs[issues[index].ID] = struct{}{}
+	}
+
+	missingIssueIDs := make([]int, 0)
+	for _, issueID := range requestedIssueIDs {
+		if _, found := foundIssueIDs[strconv.Itoa(issueID)]; !found {
+			missingIssueIDs = append(missingIssueIDs, issueID)
+		}
+	}
+	return missingIssueIDs
+}
+
+func missingIssueKeysNotIn(issues []IssueWithProperties, requestedIssueKeys []string) []string {
+	foundIssueKeys := make(map[string]struct{}, len(issues))
+	for index := range issues {
+		foundIssueKeys[issues[index].Key] = struct{}{}
+	}
+
+	missingIssueKeys := make([]string, 0)
+	for _, issueKey := range requestedIssueKeys {
+		if _, found := foundIssueKeys[issueKey]; !found {
+			missingIssueKeys = append(missingIssueKeys, issueKey)
+		}
+	}
+	return missingIssueKeys
+}
+
+func (c *Client) issueWithPropertiesByID(ctx context.Context, fields []string, issueID int, propertyKeys []string) (*IssueWithProperties, error) {
+	req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", fmt.Sprintf("/rest/api/2/issue/%d", issueID), nil)
+	if err != nil {
+		return nil, err
+	}
+	query := req.URL.Query()
+	query.Set("fields", strings.Join(fields, ","))
+	if len(propertyKeys) > 0 {
+		query.Set("properties", strings.Join(propertyKeys, ","))
+	}
+	req.URL.RawQuery = query.Encode()
+
+	result := &IssueWithProperties{}
+	resp, err := c.Client.JiraClient().Do(req, result)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get issue %d: %w", issueID, jiraClient.HandleJiraError(resp, err))
+	}
+	return result, nil
+}
+
+func (c *Client) issueWithPropertiesByKey(ctx context.Context, fields []string, issueKey string, propertyKeys []string) (*IssueWithProperties, error) {
+	req, err := c.Client.JiraClient().NewRequestWithContext(ctx, "GET", fmt.Sprintf("/rest/api/2/issue/%s", issueKey), nil)
+	if err != nil {
+		return nil, err
+	}
+	query := req.URL.Query()
+	query.Set("fields", strings.Join(fields, ","))
+	if len(propertyKeys) > 0 {
+		query.Set("properties", strings.Join(propertyKeys, ","))
+	}
+	req.URL.RawQuery = query.Encode()
+
+	result := &IssueWithProperties{}
+	resp, err := c.Client.JiraClient().Do(req, result)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get issue %s: %w", issueKey, jiraClient.HandleJiraError(resp, err))
+	}
+	return result, nil
 }
 
 func (c *Client) SearchIssues(ctx context.Context, args SearchIssuesArgs) ([]jiraBaseClient.Issue, error) {
@@ -288,6 +577,16 @@ func jqlParseIds(issues []int) string {
 		}
 	}
 	return ids
+}
+
+func jqlParseKeys(issueKeys []string) string {
+	quotedKeys := make([]string, 0, len(issueKeys))
+	for _, issueKey := range issueKeys {
+		escapedKey := strings.ReplaceAll(issueKey, `\`, `\\`)
+		escapedKey = strings.ReplaceAll(escapedKey, `"`, `\"`)
+		quotedKeys = append(quotedKeys, `"`+escapedKey+`"`)
+	}
+	return strings.Join(quotedKeys, ",")
 }
 
 // SearchIssuesWithPagination performs a paginated search using Jira API v3
