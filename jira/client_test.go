@@ -114,6 +114,281 @@ func TestIssueCommentsWithPropertiesByIDReturnsRequestedProperties(t *testing.T)
 	}
 }
 
+func TestIssuesWithPropertiesByIDRequestsLightweightFields(t *testing.T) {
+	var requestedFields string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedFields = r.URL.Query().Get("fields")
+		fmt.Fprint(w, `{
+			"issues": [{"id": "123", "key": "EXAMPLE-1"}],
+			"isLast": true
+		}`)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.IssuesWithPropertiesByID(context.Background(), []int{123})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestedFields != "id,key" {
+		t.Fatalf("expected lightweight Jira fields, got %q", requestedFields)
+	}
+	if len(issues) != 1 || issues[0].ID != "123" || issues[0].Key != "EXAMPLE-1" {
+		t.Fatalf("unexpected Jira issues: %+v", issues)
+	}
+}
+
+func TestIssuesWithPropertiesByIDFallsBackToIssueEndpoint(t *testing.T) {
+	type request struct {
+		path       string
+		jql        string
+		properties string
+	}
+	requests := make([]request, 0, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		requests = append(requests, request{
+			path:       r.URL.Path,
+			jql:        query.Get("jql"),
+			properties: query.Get("properties"),
+		})
+		if r.URL.Path == "/rest/api/2/issue/789" {
+			fmt.Fprint(w, `{
+				"id": "789",
+				"key": "EXAMPLE-3",
+				"properties": {}
+			}`)
+			return
+		}
+		if query.Get("properties") == "" {
+			fmt.Fprint(w, `{
+				"issues": [{"id": "456", "key": "EXAMPLE-2"}],
+				"isLast": true
+			}`)
+			return
+		}
+		fmt.Fprint(w, `{
+			"issues": [{"id": "123", "key": "EXAMPLE-1", "properties": {"example-property": "example value"}}],
+			"isLast": true
+		}`)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.IssuesWithPropertiesByID(
+		context.Background(),
+		[]int{123, 456, 789},
+		"example-property",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 3 || issues[0].ID != "123" || issues[1].ID != "456" || issues[2].ID != "789" {
+		t.Fatalf("unexpected Jira issues: %+v", issues)
+	}
+	if _, ok := PropertyValueFromIssue(&issues[1], "example-property"); ok {
+		t.Fatal("expected search fallback issue to have no properties")
+	}
+	if _, ok := PropertyValueFromIssue(&issues[2], "example-property"); ok {
+		t.Fatal("expected issue endpoint fallback issue to have no properties")
+	}
+	if len(requests) != 3 ||
+		requests[0].path != "/rest/api/2/search/jql" ||
+		requests[0].jql != "id IN (123,456,789)" || requests[0].properties != "example-property" ||
+		requests[1].path != "/rest/api/2/search/jql" ||
+		requests[1].jql != "id IN (456,789)" || requests[1].properties != "" ||
+		requests[2].path != "/rest/api/2/issue/789" ||
+		requests[2].properties != "example-property" {
+		t.Fatalf("unexpected Jira requests: %+v", requests)
+	}
+}
+
+func TestIssuesWithPropertiesByKeyFallsBackToIssueEndpoint(t *testing.T) {
+	type request struct {
+		path       string
+		jql        string
+		properties string
+	}
+	requests := make([]request, 0, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		requests = append(requests, request{
+			path:       r.URL.Path,
+			jql:        query.Get("jql"),
+			properties: query.Get("properties"),
+		})
+		if r.URL.Path == "/rest/api/2/issue/EXAMPLE-3" {
+			fmt.Fprint(w, `{
+				"id": "789",
+				"key": "EXAMPLE-3",
+				"properties": {}
+			}`)
+			return
+		}
+		if query.Get("properties") == "" {
+			fmt.Fprint(w, `{
+				"issues": [{"id": "456", "key": "EXAMPLE-2"}],
+				"isLast": true
+			}`)
+			return
+		}
+		fmt.Fprint(w, `{
+			"issues": [{"id": "123", "key": "EXAMPLE-1", "properties": {"example-property": "example value"}}],
+			"isLast": true
+		}`)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.IssuesWithPropertiesByKey(
+		context.Background(),
+		[]string{"EXAMPLE-1", "EXAMPLE-2", "EXAMPLE-3"},
+		"example-property",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 3 || issues[0].Key != "EXAMPLE-1" || issues[1].Key != "EXAMPLE-2" || issues[2].Key != "EXAMPLE-3" {
+		t.Fatalf("unexpected Jira issues: %+v", issues)
+	}
+	if issues[2].ID != "789" {
+		t.Fatalf("expected corrected issue ID, got %q", issues[2].ID)
+	}
+	if _, ok := PropertyValueFromIssue(&issues[1], "example-property"); ok {
+		t.Fatal("expected search fallback issue to have no properties")
+	}
+	if _, ok := PropertyValueFromIssue(&issues[2], "example-property"); ok {
+		t.Fatal("expected issue endpoint fallback issue to have no properties")
+	}
+	if len(requests) != 3 ||
+		requests[0].path != "/rest/api/2/search/jql" ||
+		requests[0].jql != `key IN ("EXAMPLE-1","EXAMPLE-2","EXAMPLE-3")` || requests[0].properties != "example-property" ||
+		requests[1].path != "/rest/api/2/search/jql" ||
+		requests[1].jql != `key IN ("EXAMPLE-2","EXAMPLE-3")` || requests[1].properties != "" ||
+		requests[2].path != "/rest/api/2/issue/EXAMPLE-3" ||
+		requests[2].properties != "example-property" {
+		t.Fatalf("unexpected Jira requests: %+v", requests)
+	}
+}
+
+func TestResolveIssuesByKeyUsesIndividualLookupForMovedKeys(t *testing.T) {
+	requests := make([]string, 0, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path+"?"+r.URL.RawQuery)
+		if r.URL.Path == "/rest/api/2/issue/OLD-1" {
+			fmt.Fprint(w, `{"id": "123", "key": "NEW-1"}`)
+			return
+		}
+		if r.URL.Path == "/rest/api/2/issue/GONE-1" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"issues": [{"id": "456", "key": "CURRENT-1"}], "isLast": true}`)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.ResolveIssuesByKey(context.Background(), []string{"CURRENT-1", "OLD-1", "GONE-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 2 {
+		t.Fatalf("expected two resolved issues, got %d", len(issues))
+	}
+	if issues["CURRENT-1"].ID != "456" || issues["CURRENT-1"].Key != "CURRENT-1" {
+		t.Fatalf("unexpected current issue: %+v", issues["CURRENT-1"])
+	}
+	if issues["OLD-1"].ID != "123" || issues["OLD-1"].Key != "NEW-1" {
+		t.Fatalf("unexpected moved issue: %+v", issues["OLD-1"])
+	}
+	if _, found := issues["GONE-1"]; found {
+		t.Fatal("expected the missing issue to be omitted")
+	}
+	if len(requests) != 3 {
+		t.Fatalf("unexpected requests: %v", requests)
+	}
+}
+
+func TestResolveIssuesWithPropertiesByKeyPreservesRequestedKeys(t *testing.T) {
+	requests := make([]string, 0, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path+"?"+r.URL.RawQuery)
+		if r.URL.Path == "/rest/api/2/issue/OLD-1" {
+			fmt.Fprintf(w, `{
+				"id": "123",
+				"key": "NEW-1",
+				"properties": {"%s": {"count": 42}}
+			}`, CustomerCaseCountProperty)
+			return
+		}
+		if r.URL.Path == "/rest/api/2/issue/GONE-1" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{
+			"issues": [
+				{"id": "456", "key": "CURRENT-1", "properties": {}},
+				{"id": "123", "key": "NEW-1", "properties": {}}
+			],
+			"isLast": true
+		}`)
+	}))
+	defer server.Close()
+
+	jc, err := jiraClient.NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{Client: jc}
+	issues, err := client.ResolveIssuesWithPropertiesByKey(
+		context.Background(),
+		[]string{"CURRENT-1", "OLD-1", "GONE-1"},
+		CustomerCaseCountProperty,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 2 {
+		t.Fatalf("expected two resolved issues, got %d", len(issues))
+	}
+	if issues["CURRENT-1"].ID != "456" || issues["CURRENT-1"].Key != "CURRENT-1" {
+		t.Fatalf("unexpected current issue: %+v", issues["CURRENT-1"])
+	}
+	if issues["OLD-1"].ID != "123" || issues["OLD-1"].Key != "NEW-1" {
+		t.Fatalf("unexpected moved issue: %+v", issues["OLD-1"])
+	}
+	movedIssue := issues["OLD-1"]
+	count, err := CustomerCaseCountFromIssue(&movedIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 42 {
+		t.Fatalf("expected moved issue count 42, got %d", count)
+	}
+	if _, found := issues["GONE-1"]; found {
+		t.Fatal("expected the missing issue to be omitted")
+	}
+	if len(requests) != 3 {
+		t.Fatalf("unexpected requests: %v", requests)
+	}
+}
+
 func TestClient_IssuesByID(t *testing.T) {
 	tokenData := os.Getenv("JIRA_API_KEY")
 	if len(tokenData) == 0 {

@@ -13,8 +13,8 @@ type Client struct {
 	*bigquery.Client
 }
 
-func NewBigQueryClient(project, credentialsFile string) (*Client, error) {
-	bc, err := bigquery.NewClient(context.Background(), project, option.WithCredentialsFile(credentialsFile))
+func NewBigQueryClient(ctx context.Context, project, credentialsFile string) (*Client, error) {
+	bc, err := bigquery.NewClient(ctx, project, option.WithCredentialsFile(credentialsFile))
 	if err != nil {
 		return nil, fmt.Errorf("unable to create BigQuery client: %v", err)
 	}
