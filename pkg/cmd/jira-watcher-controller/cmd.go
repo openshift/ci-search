@@ -129,7 +129,7 @@ func (o *Options) Run(ctx context.Context) error {
 	)
 	jiraLister := jira.NewIssueLister(jiraInformer.GetIndexer())
 
-	bqc, err := bigquery.NewBigQueryClient(o.GoogleProjectID, o.GoogleServiceAccountCredentialFile)
+	bqc, err := bigquery.NewBigQueryClient(ctx, o.GoogleProjectID, o.GoogleServiceAccountCredentialFile)
 	if err != nil {
 		klog.Fatalf("Unable to configure bigquery client: %v", err)
 	}

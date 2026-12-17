@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -50,7 +51,7 @@ func NewJiraTicketBackfillCommand() *cobra.Command {
 			if err := o.Validate(ctx); err != nil {
 				return err
 			}
-			return o.Run(ctx)
+			return o.Run(ctx, cmd.OutOrStdout())
 		},
 	}
 
@@ -94,24 +95,37 @@ func (o *Options) Validate(_ context.Context) error {
 	return nil
 }
 
-func (o *Options) Run(ctx context.Context) error {
+func (o *Options) Run(ctx context.Context, output io.Writer) (err error) {
 	started := time.Now()
-	bigQueryClient, err := bigqueryclient.NewBigQueryClient(o.GoogleProjectID, o.GoogleServiceAccountCredentialFile)
-	if err != nil {
-		return fmt.Errorf("unable to create BigQuery client: %w", err)
-	}
-
-	rows, err := o.ticketRows(ctx, bigQueryClient)
-	if err != nil {
-		return err
-	}
-	klog.Infof("Found %d BigQuery rows without a customer case count", len(rows))
 
 	upstreamJiraClient, err := o.jira.Client()
 	if err != nil {
 		return fmt.Errorf("unable to create Jira client: %w", err)
 	}
 	jiraClient := &jira.Client{Client: upstreamJiraClient}
+
+	bigQueryClient, err := bigqueryclient.NewBigQueryClient(ctx, o.GoogleProjectID, o.GoogleServiceAccountCredentialFile)
+	if err != nil {
+		return fmt.Errorf("unable to create BigQuery client: %w", err)
+	}
+	defer func() {
+		closeErr := bigQueryClient.Close()
+		if closeErr == nil {
+			return
+		}
+		closeErr = fmt.Errorf("unable to close BigQuery client: %w", closeErr)
+		if err == nil {
+			err = closeErr
+			return
+		}
+		klog.Errorf("%v", closeErr)
+	}()
+
+	rows, err := o.ticketRows(ctx, bigQueryClient)
+	if err != nil {
+		return err
+	}
+	klog.Infof("Found %d BigQuery rows without a customer case count", len(rows))
 
 	batches, err := batchIssueKeys(rows, o.BatchSize)
 	if err != nil {
@@ -135,8 +149,8 @@ func (o *Options) Run(ctx context.Context) error {
 			return err
 		}
 
-		for _, update := range batchUpdates {
-			fmt.Printf("PLANNED customer_case_count=%d issue_id=%s issue_key=%s\n", update.Count, update.IssueID, update.IssueKey)
+		if err := printPlannedUpdates(output, batchUpdates); err != nil {
+			return err
 		}
 		if !o.DryRun && len(batchUpdates) > 0 {
 			if err := bigQueryClient.WriteRows(ctx, o.BigQueryDataset, o.BigQueryTable, batchUpdates); err != nil {
@@ -149,7 +163,11 @@ func (o *Options) Run(ctx context.Context) error {
 	}
 	if len(missing) > 0 {
 		if o.ZeroMissing {
-			klog.Warningf("Wrote a zero customer case count for %d Jira-unresolved issues: %v", len(missing), missing)
+			if o.DryRun {
+				klog.Warningf("Would write a zero customer case count for %d Jira-unresolved issues: %v", len(missing), missing)
+			} else {
+				klog.Warningf("Wrote a zero customer case count for %d Jira-unresolved issues: %v", len(missing), missing)
+			}
 		} else {
 			klog.Warningf("No valid Jira customer case count for %d issues: %v", len(missing), missing)
 		}
@@ -161,6 +179,15 @@ func (o *Options) Run(ctx context.Context) error {
 		klog.Infof("Inserted %d BigQuery rows", inserted)
 	}
 	klog.Infof("Jira ticket backfill completed in %s", time.Since(started))
+	return nil
+}
+
+func printPlannedUpdates(output io.Writer, updates []PlannedUpdate) error {
+	for _, update := range updates {
+		if _, err := fmt.Fprintf(output, "PLANNED customer_case_count=%d issue_id=%s issue_key=%s\n", update.Count, update.IssueID, update.IssueKey); err != nil {
+			return fmt.Errorf("unable to print planned updates: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -30,9 +30,14 @@ func TestBuildTicketQuery(t *testing.T) {
 		t.Fatalf("expected query to include a limit, got %s", query)
 	}
 
-	for _, invalid := range []string{"bad-project`", "bad-dataset\"", "bad-table;"} {
-		if _, err := buildTicketQuery(invalid, "jira_data", "tickets", 0); err == nil {
-			t.Fatalf("expected identifier %q to be rejected", invalid)
+	invalidIdentifiers := []string{"bad-project`", "bad-dataset\"", "bad-table;"}
+	for _, invalid := range invalidIdentifiers {
+		for position := range []string{"project", "dataset", "view"} {
+			identifiers := []string{"valid-project", "valid-dataset", "valid-table"}
+			identifiers[position] = invalid
+			if _, err := buildTicketQuery(identifiers[0], identifiers[1], identifiers[2], 0); err == nil {
+				t.Fatalf("expected identifier %q in position %d to be rejected", invalid, position)
+			}
 		}
 	}
 }
